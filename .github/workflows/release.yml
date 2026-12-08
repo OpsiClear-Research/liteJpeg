@@ -1,0 +1,121 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  package-linux:
+    name: Package Linux x86_64
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld ninja-build cmake
+      - name: Build litejpeg (zero dependencies)
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_LINKER=/usr/bin/ld.lld \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DLITEJPEG_BUILD_TESTS=OFF -DLITEJPEG_BUILD_BENCH=OFF -DLITEJPEG_BUILD_EXAMPLES=OFF
+          cmake --build build --parallel
+      - name: Stage archive
+        run: |
+          cmake --install build --prefix dist/litejpeg-linux-x64
+          cp LICENSE NOTICE README.md dist/litejpeg-linux-x64/
+          tar -czf litejpeg-linux-x64.tar.gz -C dist litejpeg-linux-x64
+          sha256sum litejpeg-linux-x64.tar.gz > litejpeg-linux-x64.tar.gz.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: litejpeg-linux-x64
+          path: |
+            litejpeg-linux-x64.tar.gz
+            litejpeg-linux-x64.tar.gz.sha256
+
+  package-macos:
+    name: Package macOS arm64
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Ninja
+        run: brew install ninja
+      - name: Build litejpeg (zero dependencies)
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DLITEJPEG_BUILD_TESTS=OFF -DLITEJPEG_BUILD_BENCH=OFF -DLITEJPEG_BUILD_EXAMPLES=OFF
+          cmake --build build --parallel
+      - name: Stage archive
+        run: |
+          cmake --install build --prefix dist/litejpeg-macos-arm64
+          cp LICENSE NOTICE README.md dist/litejpeg-macos-arm64/
+          tar -czf litejpeg-macos-arm64.tar.gz -C dist litejpeg-macos-arm64
+          shasum -a 256 litejpeg-macos-arm64.tar.gz > litejpeg-macos-arm64.tar.gz.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: litejpeg-macos-arm64
+          path: |
+            litejpeg-macos-arm64.tar.gz
+            litejpeg-macos-arm64.tar.gz.sha256
+
+  package-windows:
+    name: Package Windows x64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build litejpeg (zero dependencies)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) { throw 'VS2022 not found' }
+          Import-Module (Join-Path $vsPath 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $vsPath -SkipAutomaticLocation -DevCmdArguments '-arch=amd64 -host_arch=amd64'
+          $clang = Join-Path $vsPath 'VC\Tools\Llvm\x64\bin\clang-cl.exe'
+          if (-not (Test-Path $clang)) { $clang = (Get-Command clang-cl.exe).Source }
+          $clang = $clang -replace '\\', '/'
+          $linker = Join-Path $vsPath 'VC\Tools\Llvm\x64\bin\lld-link.exe'
+          if (-not (Test-Path $linker)) { $linker = (Get-Command lld-link.exe).Source }
+          $linker = $linker -replace '\\', '/'
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release `
+            "-DCMAKE_C_COMPILER=$clang" "-DCMAKE_CXX_COMPILER=$clang" "-DCMAKE_LINKER=$linker" `
+            -DCMAKE_INSTALL_LIBDIR=lib `
+            -DLITEJPEG_BUILD_TESTS=OFF -DLITEJPEG_BUILD_BENCH=OFF -DLITEJPEG_BUILD_EXAMPLES=OFF
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --install build --prefix dist/litejpeg-windows-x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item LICENSE, NOTICE, README.md dist\litejpeg-windows-x64\
+          Compress-Archive -Path dist\litejpeg-windows-x64 -DestinationPath litejpeg-windows-x64.zip -Force
+          $hash = (Get-FileHash -Algorithm SHA256 litejpeg-windows-x64.zip).Hash.ToLowerInvariant()
+          "$hash  litejpeg-windows-x64.zip" | Out-File -FilePath litejpeg-windows-x64.zip.sha256 -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: litejpeg-windows-x64
+          path: |
+            litejpeg-windows-x64.zip
+            litejpeg-windows-x64.zip.sha256
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [ package-linux, package-macos, package-windows ]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: artifacts/*

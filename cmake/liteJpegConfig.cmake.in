@@ -1,0 +1,9 @@
+@PACKAGE_INIT@
+
+if(@LJ_FIND_THREADS@)
+    include(CMakeFindDependencyMacro)
+    find_dependency(Threads)
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/liteJpegTargets.cmake")
+check_required_components(liteJpeg)

@@ -1,0 +1,399 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  linux-core-only:
+    name: Linux Core Library Only (Zero Dependencies)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Repository & License Invariants (Pre-Build)
+        run: python3 scripts/check_invariants.py
+      - name: Install toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld ninja-build cmake pkg-config
+      - name: Configure & Build Zero-Dep Library
+        run: |
+          cmake -S . -B build-core -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_LINKER=/usr/bin/ld.lld \
+            -DLITEJPEG_BUILD_TESTS=OFF -DLITEJPEG_BUILD_BENCH=OFF -DLITEJPEG_BUILD_EXAMPLES=OFF
+          cmake --build build-core --parallel 2>&1 | tee build.log
+          if grep -E '(^|[^[:alnum:]_])warning:' build.log | grep -vq '^CMake Warning'; then
+            echo "::error::Compiler warnings detected in linux-core-only!"
+            exit 1
+          fi
+          python3 scripts/check_invariants.py --build-dir build-core --check-headers --cxx clang++ --cc clang
+          cmake --install build-core --prefix "$PWD/build-core/install"
+          STATIC_PC=$(find "$PWD/build-core/install" -name litejpeg.pc | head -n 1)
+          test -n "$STATIC_PC"
+          export PKG_CONFIG_PATH="$(dirname "$STATIC_PC")"
+          mkdir -p build-core/consumer
+          cat > build-core/consumer/main.cpp <<'EOF'
+          // SPDX-License-Identifier: Apache-2.0
+          #include <litejpeg/c_api.h>
+          #include <litejpeg/session.hpp>
+
+          int main() {
+              litejpeg::Session session;
+              const auto result = session.decoder().query_memory_footprint();
+              return result.owned_in_use_bytes == 0 && lj_abi_version() == LITEJPEG_ABI_VERSION ? 0 : 1;
+          }
+          EOF
+          clang++ -std=c++20 -Wall -Wextra -Wpedantic -Werror build-core/consumer/main.cpp \
+            $(pkg-config --static --cflags --libs litejpeg) -o build-core/consumer/consumer
+          ./build-core/consumer/consumer
+      - name: Shared Library + cmake --install + Consumer find_package(liteJpeg) & pkg-config Smoke
+        run: |
+          cmake -S . -B build-shared -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DLITEJPEG_BUILD_SHARED=ON -DLITEJPEG_BUILD_TESTS=OFF \
+            -DLITEJPEG_BUILD_BENCH=OFF -DLITEJPEG_BUILD_EXAMPLES=OFF
+          cmake --build build-shared --parallel
+          python3 scripts/check_invariants.py --build-dir build-shared
+          cmake --install build-shared --prefix "$PWD/build-shared/install"
+
+          SHARED_SO=$(find "$PWD/build-shared/install" -name 'liblitejpeg.so.0.1.0' | head -n 1)
+          test -f "$SHARED_SO"
+          SHARED_LIBDIR="$(dirname "$SHARED_SO")"
+          test -L "$SHARED_LIBDIR/liblitejpeg.so.0"
+          test -L "$SHARED_LIBDIR/liblitejpeg.so"
+
+          SHARED_PC=$(find "$PWD/build-shared/install" -name litejpeg.pc | head -n 1)
+          test -n "$SHARED_PC"
+          export PKG_CONFIG_PATH="$(dirname "$SHARED_PC")"
+
+          mkdir -p build-shared/consumer
+          cat > build-shared/consumer/CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.20)
+          project(consumer LANGUAGES CXX)
+          find_package(liteJpeg CONFIG REQUIRED)
+          get_target_property(library_type litejpeg::litejpeg TYPE)
+          if(NOT library_type STREQUAL "SHARED_LIBRARY")
+            message(FATAL_ERROR "Expected the installed shared library")
+          endif()
+          add_executable(consumer main.cpp)
+          target_link_libraries(consumer PRIVATE litejpeg::litejpeg)
+          EOF
+          cat > build-shared/consumer/main.cpp <<'EOF'
+          // SPDX-License-Identifier: Apache-2.0
+          #include <litejpeg/c_api.h>
+          #include <litejpeg/session.hpp>
+
+          int main() {
+              litejpeg::Session session;
+              const auto result = session.decoder().query_memory_footprint();
+              return result.owned_in_use_bytes == 0 && lj_abi_version() == LITEJPEG_ABI_VERSION ? 0 : 1;
+          }
+          EOF
+          cmake -S build-shared/consumer -B build-shared/consumer-build -G Ninja \
+            -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_PREFIX_PATH="$PWD/build-shared/install"
+          cmake --build build-shared/consumer-build
+          ./build-shared/consumer-build/consumer
+
+          clang++ -std=c++20 -Wall -Wextra -Wpedantic -Werror build-shared/consumer/main.cpp \
+            $(pkg-config --cflags --libs litejpeg) -Wl,-rpath,"$SHARED_LIBDIR" \
+            -o build-shared/consumer/cpp_pkg_consumer
+          ./build-shared/consumer/cpp_pkg_consumer
+
+          cat > build-shared/consumer/c_consumer.c <<'EOF'
+          // SPDX-License-Identifier: Apache-2.0
+          #include <litejpeg/c_api.h>
+          #include <stddef.h>
+          #include <stdint.h>
+
+          static uint8_t noop_marker_cb(void* ctx, uint8_t marker, const uint8_t* payload, size_t len) {
+              (void)ctx;
+              (void)marker;
+              (void)payload;
+              (void)len;
+              return 1u;
+          }
+
+          int main(void) {
+              if (lj_abi_version() != LITEJPEG_ABI_VERSION) return 1;
+              lj_decoder_t* dec = lj_decoder_create(NULL, NULL);
+              if (!dec) return 2;
+              uint8_t bad[2] = {0, 0};
+              const lj_decode_result_t r = lj_enumerate_markers(dec, bad, sizeof(bad), noop_marker_cb, NULL, NULL);
+              lj_decoder_destroy(dec);
+              return r.error_code == LJ_ERROR_INVALID_HEADER ? 0 : 3;
+          }
+          EOF
+          clang -std=c11 -Wall -Wextra -Wpedantic -Werror build-shared/consumer/c_consumer.c \
+            $(pkg-config --cflags --libs litejpeg) -Wl,-rpath,"$SHARED_LIBDIR" \
+            -o build-shared/consumer/c_consumer
+          ./build-shared/consumer/c_consumer
+
+  linux-clang-release:
+    name: Linux Clang Release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld nasm ninja-build cmake
+      - name: Configure
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_LINKER=/usr/bin/ld.lld -DCMAKE_ASM_NASM_COMPILER=/usr/bin/nasm
+      - name: Build litejpeg (0 warnings) & Tests/Bench
+        run: |
+          cmake --build build --target litejpeg --parallel 2>&1 | tee core.log
+          if grep -E '(^|[^[:alnum:]_])warning:' core.log | grep -vq '^CMake Warning'; then
+            echo "::error::Compiler warnings detected in litejpeg!"
+            exit 1
+          fi
+          cmake --build build --parallel
+      - name: Run Tests & Bench Smoke
+        run: |
+          ctest --test-dir build --output-on-failure
+          ./build/litejpeg_bench ./build/corpus --fast-modes
+      - name: Build Optional nvJPEG Backend (0 warnings)
+        run: |
+          cmake -S . -B build-nvjpeg -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_LINKER=/usr/bin/ld.lld \
+            -DLITEJPEG_ENABLE_NVJPEG=ON \
+            -DLITEJPEG_BUILD_TESTS=OFF -DLITEJPEG_BUILD_BENCH=OFF -DLITEJPEG_BUILD_EXAMPLES=OFF
+          cmake --build build-nvjpeg --target litejpeg --parallel 2>&1 | tee nvjpeg.log
+          if grep -E '(^|[^[:alnum:]_])warning:' nvjpeg.log | grep -vq '^CMake Warning'; then
+            echo "::error::Compiler warnings detected in optional nvJPEG build!"
+            exit 1
+          fi
+
+  linux-clang-ubsan:
+    name: Linux Clang UBSan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld nasm ninja-build cmake
+      - name: Configure & Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_LINKER=/usr/bin/ld.lld -DCMAKE_ASM_NASM_COMPILER=/usr/bin/nasm \
+            -DLITEJPEG_ENABLE_UBSAN=ON
+          cmake --build build --target litejpeg --parallel 2>&1 | tee core.log
+          if grep -E '(^|[^[:alnum:]_])warning:' core.log | grep -vq '^CMake Warning'; then
+            echo "::error::Compiler warnings detected in UBSan core!"
+            exit 1
+          fi
+          cmake --build build --parallel
+      - name: Run UBSan Gates
+        run: |
+          clang -std=c11 -Wall -Wextra -Wpedantic -Werror -Iinclude -c examples/c_api_example.c \
+            -o build/c_api_example_c11.o
+          ctest --test-dir build --output-on-failure
+      - name: Build and Run Sanitized Fuzzer Smoke
+        run: |
+          cmake -S . -B build-fuzzer -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DLITEJPEG_BUILD_FUZZER=ON -DLITEJPEG_BUILD_TESTS=OFF \
+            -DLITEJPEG_BUILD_BENCH=OFF -DLITEJPEG_BUILD_EXAMPLES=OFF
+          cmake --build build-fuzzer --target litejpeg_fuzzer --parallel
+          ./build-fuzzer/litejpeg_fuzzer -runs=200 ./build/corpus
+
+  linux-gcc-release:
+    name: Linux GCC Release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq g++ nasm ninja-build cmake
+      - name: Configure & Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ \
+            -DCMAKE_ASM_NASM_COMPILER=/usr/bin/nasm
+          cmake --build build --target litejpeg --parallel 2>&1 | tee core.log
+          if grep -E '(^|[^[:alnum:]_])warning:' core.log | grep -vq '^CMake Warning'; then
+            echo "::error::Compiler warnings detected in GCC build!"
+            exit 1
+          fi
+          cmake --build build --parallel
+      - name: Run Tests
+        run: ctest --test-dir build --output-on-failure
+
+  windows-clangcl-arm64:
+    name: Windows clang-cl Release + ARM64 Cross-Check
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install NASM
+        shell: powershell
+        run: |
+          choco install nasm -y --no-progress
+          "$env:ProgramFiles\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Discover VS2022 & Configure
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) { throw 'VS2022 not found' }
+          Import-Module (Join-Path $vsPath 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $vsPath -SkipAutomaticLocation -DevCmdArguments '-arch=amd64 -host_arch=amd64'
+          $clang = Join-Path $vsPath 'VC\Tools\Llvm\x64\bin\clang-cl.exe'
+          if (-not (Test-Path $clang)) { $clang = (Get-Command clang-cl.exe).Source }
+          $clang = $clang -replace '\\', '/'
+          $linker = Join-Path $vsPath 'VC\Tools\Llvm\x64\bin\lld-link.exe'
+          if (-not (Test-Path $linker)) { $linker = (Get-Command lld-link.exe).Source }
+          $linker = $linker -replace '\\', '/'
+          $nasm = ((Get-Command nasm.exe).Source) -replace '\\', '/'
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release `
+            "-DCMAKE_C_COMPILER=$clang" "-DCMAKE_CXX_COMPILER=$clang" "-DCMAKE_LINKER=$linker" `
+            "-DCMAKE_ASM_NASM_COMPILER=$nasm"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build litejpeg (0 warnings) & Tests/Bench
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module (Join-Path $vsPath 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $vsPath -SkipAutomaticLocation -DevCmdArguments '-arch=amd64 -host_arch=amd64'
+          $out = & { $ErrorActionPreference = 'Continue'; cmake --build build --target litejpeg --parallel 2>&1 }
+          $out | Out-Host
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($out -match '\bwarning(?:\s+[A-Z]+[0-9]+)?:') { throw 'Compiler warnings in Windows litejpeg!' }
+          python scripts/check_invariants.py --build-dir build --check-headers
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run Windows Tests & ARM64 /W4 /WX Check
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ctest --test-dir build --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\scripts\check_arm64.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Stock VS2022 MSVC cl.exe Zero-Warning & CTest Check
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . .\scripts\find_vs.ps1
+          $vsPath = Find-Vs2022Path
+          Import-Module (Join-Path $vsPath 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $vsPath -SkipAutomaticLocation -DevCmdArguments '-arch=amd64 -host_arch=amd64'
+          $nasm = ((Get-Command nasm.exe).Source) -replace '\\', '/'
+          cmake -S . -B build-msvc -G Ninja -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_C_COMPILER=cl.exe -DCMAKE_CXX_COMPILER=cl.exe `
+            "-DCMAKE_ASM_NASM_COMPILER=$nasm" `
+            -DLITEJPEG_BUILD_TESTS=ON -DLITEJPEG_BUILD_BENCH=OFF -DLITEJPEG_BUILD_EXAMPLES=ON
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $out = & { $ErrorActionPreference = 'Continue'; cmake --build build-msvc --target litejpeg --parallel 2>&1 }
+          $out | Out-Host
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($out -match '\bwarning(?:\s+[A-Z]+[0-9]+)?\s*:') { throw 'Compiler warnings in stock MSVC litejpeg build!' }
+          cmake --build build-msvc --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir build-msvc --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\build-msvc\litejpeg_example_basic.exe build-msvc\corpus\texture_1080p_q85_420.jpg
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\build-msvc\litejpeg_example_c_api.exe build-msvc\corpus\texture_1080p_q85_420.jpg
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  macos-arm64-neon:
+    name: macOS Apple Silicon (ARM64 NEON Live)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Ninja
+        run: brew install ninja
+      - name: Configure & Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target litejpeg --parallel 2>&1 | tee core.log
+          if grep -E '(^|[^[:alnum:]_])warning:' core.log | grep -vq '^CMake Warning'; then
+            echo "::error::Compiler warnings detected in macOS litejpeg!"
+            exit 1
+          fi
+          cmake --build build --parallel
+      - name: Run Live ARM64 NEON Tests
+        run: ctest --test-dir build --output-on-failure
+      - name: Build & Test Optional VideoToolbox Backend (0 warnings)
+        run: |
+          cmake -S . -B build -DLITEJPEG_ENABLE_VIDEOTOOLBOX=ON
+          cmake --build build --target litejpeg --parallel 2>&1 | tee vt.log
+          if grep -E '(^|[^[:alnum:]_])warning:' vt.log | grep -vq '^CMake Warning'; then
+            echo "::error::Compiler warnings detected in optional macOS VideoToolbox build!"
+            exit 1
+          fi
+          cmake --build build --parallel
+          ctest --test-dir build --output-on-failure
+
+  linux-clang-asan:
+    name: Linux Clang ASan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld nasm ninja-build cmake
+      - name: Configure & Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_LINKER=/usr/bin/ld.lld -DCMAKE_ASM_NASM_COMPILER=/usr/bin/nasm \
+            -DLITEJPEG_ENABLE_ASAN=ON -DLITEJPEG_BUILD_BENCH=OFF
+          cmake --build build --target litejpeg --parallel 2>&1 | tee core.log
+          if grep -E '(^|[^[:alnum:]_])warning:' core.log | grep -vq '^CMake Warning'; then
+            echo "::error::Compiler warnings detected in ASan core!"
+            exit 1
+          fi
+          cmake --build build --parallel
+      - name: Run ASan Gates
+        run: |
+          ASAN_OPTIONS=detect_leaks=1:halt_on_error=1:abort_on_error=1 \
+            ctest --test-dir build --output-on-failure
+
+  linux-clang-tsan:
+    name: Linux Clang TSan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld nasm ninja-build cmake
+      - name: Configure & Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_LINKER=/usr/bin/ld.lld -DCMAKE_ASM_NASM_COMPILER=/usr/bin/nasm \
+            -DLITEJPEG_ENABLE_TSAN=ON -DLITEJPEG_BUILD_BENCH=OFF
+          cmake --build build --target litejpeg --parallel 2>&1 | tee core.log
+          if grep -E '(^|[^[:alnum:]_])warning:' core.log | grep -vq '^CMake Warning'; then
+            echo "::error::Compiler warnings detected in TSan core!"
+            exit 1
+          fi
+          cmake --build build --parallel
+      - name: Run TSan Gates
+        run: |
+          TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1 \
+            ctest --test-dir build --output-on-failure

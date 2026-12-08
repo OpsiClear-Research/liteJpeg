@@ -1,0 +1,10 @@
+prefix=@LJ_PC_PREFIX@
+libdir=@LJ_PC_LIBDIR@
+includedir=@LJ_PC_INCLUDEDIR@
+
+Name: litejpeg
+Description: Zero-dependency C++20/C11 JPEG decoder (baseline, progressive, arithmetic, lossless, 12-bit, SIMD & GPU)
+Version: @PROJECT_VERSION@
+Libs: -L${libdir} -llitejpeg
+Libs.private: @LJ_PC_LIBS_PRIVATE@
+Cflags: -I${includedir} @LJ_PC_CFLAGS@

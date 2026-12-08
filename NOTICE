@@ -1,0 +1,11 @@
+liteJpeg
+Copyright 2026 OpsiClear Research
+
+This product includes software developed at OpsiClear Research.
+
+Third-Party Test & Benchmark Harnesses (Not Linked by `litejpeg`):
+The core `litejpeg` library has zero external link or third-party dependencies.
+When CMake is configured with `-DLITEJPEG_BUILD_TESTS=ON` or
+`-DLITEJPEG_BUILD_BENCH=ON`, optional test and benchmark executables fetch
+`libjpeg-turbo` (BSD-3-Clause / IJG / zlib licenses) solely as an external
+differential correctness oracle and performance reference.
